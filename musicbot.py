@@ -13,6 +13,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import CommandStart
 from aiogram.types import LinkPreviewOptions, Message
+from shazamio import Shazam
 
 dp = Dispatcher()
 logger = logging.getLogger(__name__)
@@ -25,7 +26,7 @@ recognition_slots = asyncio.Semaphore(2)
 async def start(message: Message):
     await message.answer(
         "Отправь название песни, аудио, голосовое сообщение или видео. "
-        "Для распознавания фрагмент звука обрабатывается сервисом AudD."
+        "Для распознавания звуковой отпечаток отправляется в Shazam."
     )
 
 
@@ -176,10 +177,6 @@ async def recognize_media(message: Message, bot: Bot):
     if media.file_size and media.file_size > 20_000_000:
         await message.answer("Файл слишком большой. Отправь фрагмент размером до 20 МБ.")
         return
-    if not (api_token := os.getenv("AUDD_API_TOKEN", "").strip()):
-        await message.answer("Распознавание пока не настроено. Нужен ключ AudD.")
-        return
-
     async with recognition_slots:
         await message.answer("Распознаю музыку…")
         try:
@@ -190,11 +187,12 @@ async def recognize_media(message: Message, bot: Bot):
                 if not await extract_audio(source, clip):
                     await message.answer("Не удалось извлечь звук. Попробуй другое видео или аудио.")
                     return
-                track = await identify_track(clip, api_token)
+                track = await identify_track(clip)
         except FileNotFoundError:
             await message.answer("На сервере недоступен FFmpeg.")
             return
-        except (aiohttp.ClientError, TelegramAPIError, TimeoutError, ValueError, RuntimeError):
+        except (aiohttp.ClientError, TelegramAPIError, TimeoutError, ValueError, RuntimeError) as exc:
+            logger.warning("Music recognition failed (%s)", type(exc).__name__)
             await message.answer("Сервис распознавания сейчас недоступен. Попробуй позже.")
             return
 
@@ -225,25 +223,25 @@ async def extract_audio(source: Path, clip: Path):
             await process.wait()
 
 
-async def identify_track(clip: Path, api_token: str):
-    form = aiohttp.FormData()
-    form.add_field("api_token", api_token)
-    form.add_field("file", clip.read_bytes(), filename="clip.mp3", content_type="audio/mpeg")
-    async with aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=30), trust_env=True
-    ) as session:
-        async with session.post("https://api.audd.io/", data=form, allow_redirects=False) as response:
-            response.raise_for_status()
-            payload = await response.json()
-    if not isinstance(payload, dict) or payload.get("status") != "success":
-        raise RuntimeError("AudD returned an error")
-    result = payload.get("result")
-    if result is not None and (
-        not isinstance(result, dict)
-        or not all(isinstance(result.get(key), str) and result[key].strip() for key in ("artist", "title"))
-    ):
-        raise ValueError("Invalid track metadata")
-    return result
+async def identify_track(clip: Path):
+    async with asyncio.timeout(30):
+        async with Shazam() as shazam:
+            result = await shazam.recognize(clip)
+
+    if not isinstance(result, dict):
+        raise ValueError("Invalid Shazam response")
+    track = result.get("track")
+    if track is None:
+        if result.get("matches") == []:
+            return None
+        raise ValueError("Invalid Shazam response")
+    if not isinstance(track, dict):
+        raise ValueError("Invalid Shazam track")
+    artist = track.get("subtitle")
+    title = track.get("title")
+    if not all(isinstance(value, str) and value.strip() for value in (artist, title)):
+        raise ValueError("Invalid Shazam track metadata")
+    return {"artist": artist.strip(), "title": title.strip()}
 
 
 async def main():

@@ -1,2 +1,3 @@
 aiogram==3.34.0
 aiohttp>=3.9,<4
+shazamio==0.9.0
