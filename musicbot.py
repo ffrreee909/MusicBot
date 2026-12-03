@@ -112,18 +112,33 @@ async def send_search_results(message: Message, query: str, heading: str = ""):
     )
 
 
+def is_contact_message(message: Message) -> bool:
+    sender = message.from_user
+    return bool(
+        message.business_connection_id
+        and sender
+        and not sender.is_bot
+        and not message.sender_business_bot
+        and sender.id == message.chat.id
+    )
+
+
+async def can_reply_to_contact(message: Message, bot: Bot) -> bool:
+    connection = await bot.get_business_connection(message.business_connection_id)
+    return bool(
+        connection.is_enabled
+        and connection.rights
+        and connection.rights.can_reply
+        and message.chat.id != connection.user.id
+    )
+
+
 @dp.business_message(F.text, F.chat.type == "private")
 async def music_for_contact(message: Message, bot: Bot):
-    sender = message.from_user
-    connection_id = message.business_connection_id
     query = message.text.strip()
     normalized = normalize(query)
     if (
-        not connection_id
-        or not sender
-        or sender.is_bot
-        or message.sender_business_bot
-        or sender.id != message.chat.id
+        not is_contact_message(message)
         or not 1 <= len(query) <= 100
         or not 1 <= len(normalized.split()) <= 10
         or query.startswith("/")
@@ -139,13 +154,7 @@ async def music_for_contact(message: Message, bot: Bot):
         return
 
     try:
-        connection = await bot.get_business_connection(connection_id)
-        if (
-            not connection.is_enabled
-            or not connection.rights
-            or not connection.rights.can_reply
-            or sender.id == connection.user.id
-        ):
+        if not await can_reply_to_contact(message, bot):
             return
 
         results = await search_sources(query, exact=True)
@@ -153,7 +162,7 @@ async def music_for_contact(message: Message, bot: Bot):
             results.append(search_links(query))
             await bot.send_message(
                 chat_id=message.chat.id,
-                business_connection_id=connection_id,
+                business_connection_id=message.business_connection_id,
                 text="\n\n".join(results),
                 parse_mode="HTML",
                 link_preview_options=no_preview,
@@ -162,7 +171,21 @@ async def music_for_contact(message: Message, bot: Bot):
         logger.warning("Telegram rejected a secretary action (%s)", type(exc).__name__)
 
 
-@dp.message(F.audio | F.voice | F.video | F.video_note | F.document)
+media_filter = F.audio | F.voice | F.video | F.video_note | F.document
+
+
+@dp.business_message(media_filter, F.chat.type == "private")
+async def recognize_contact_media(message: Message, bot: Bot):
+    if not is_contact_message(message):
+        return
+    try:
+        if await can_reply_to_contact(message, bot):
+            await recognize_media(message, bot)
+    except TelegramAPIError as exc:
+        logger.warning("Telegram rejected a secretary action (%s)", type(exc).__name__)
+
+
+@dp.message(media_filter)
 async def recognize_media(message: Message, bot: Bot):
     media = message.audio or message.voice or message.video or message.video_note or message.document
     if message.document:
@@ -172,7 +195,8 @@ async def recognize_media(message: Message, bot: Bot):
             ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".flac",
             ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v",
         }:
-            await message.answer("Отправь аудио или видео.")
+            if not message.business_connection_id:
+                await message.answer("Отправь аудио или видео.")
             return
     if media.file_size and media.file_size > 20_000_000:
         await message.answer("Файл слишком большой. Отправь фрагмент размером до 20 МБ.")
