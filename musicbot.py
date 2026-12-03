@@ -3,9 +3,10 @@ import html
 import logging
 import os
 import re
+import sys
 import unicodedata
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from tempfile import TemporaryDirectory
 
 import aiohttp
@@ -25,7 +26,7 @@ recognition_slots = asyncio.Semaphore(2)
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "Отправь название песни, аудио, голосовое сообщение или видео. "
+        "Отправь название песни, аудио, голосовое сообщение, видео или ссылку на ролик в TikTok или Instagram. "
         "Для распознавания звуковой отпечаток отправляется в Shazam."
     )
 
@@ -93,8 +94,34 @@ def search_links(query):
     )
 
 
+def public_video_url(text: str) -> str | None:
+    link = re.search(r"https?://[^\s<>]+", text, re.IGNORECASE)
+    if not link:
+        return None
+    try:
+        url = urlsplit(link.group().rstrip(").,!?]"))
+    except ValueError:
+        return None
+
+    host = url.netloc.lower()
+    path = url.path.rstrip("/")
+    if host in {"tiktok.com", "www.tiktok.com", "m.tiktok.com"}:
+        if re.fullmatch(r"/@[\w.-]+/video/\d+|/t/[A-Za-z0-9]+", path, re.ASCII):
+            return f"https://www.tiktok.com{path}/"
+    if host in {"vm.tiktok.com", "vt.tiktok.com"}:
+        if re.fullmatch(r"/[A-Za-z0-9]+", path):
+            return f"https://{host}{path}/"
+    if host in {"instagram.com", "www.instagram.com", "m.instagram.com"}:
+        if re.fullmatch(r"/(?:p|reel|reels|tv)/[A-Za-z0-9_-]+", path):
+            return f"https://www.instagram.com{path}/"
+    return None
+
+
 @dp.message(F.text)
 async def music(message: Message):
+    if url := public_video_url(message.text):
+        await recognize_video_url(message, url)
+        return
     query = message.text.strip()[:200]
     if not query:
         return
@@ -135,11 +162,20 @@ async def can_reply_to_contact(message: Message, bot: Bot) -> bool:
 
 @dp.business_message(F.text, F.chat.type == "private")
 async def music_for_contact(message: Message, bot: Bot):
+    if not is_contact_message(message):
+        return
     query = message.text.strip()
+    if url := public_video_url(query):
+        try:
+            if await can_reply_to_contact(message, bot):
+                await recognize_video_url(message, url)
+        except TelegramAPIError as exc:
+            logger.warning("Telegram rejected a secretary action (%s)", type(exc).__name__)
+        return
+
     normalized = normalize(query)
     if (
-        not is_contact_message(message)
-        or not 1 <= len(query) <= 100
+        not 1 <= len(query) <= 100
         or not 1 <= len(normalized.split()) <= 10
         or query.startswith("/")
         or "\n" in query
@@ -220,6 +256,64 @@ async def recognize_media(message: Message, bot: Bot):
             await message.answer("Сервис распознавания сейчас недоступен. Попробуй позже.")
             return
 
+    await send_recognized_track(message, track)
+
+
+async def recognize_video_url(message: Message, url: str):
+    async with recognition_slots:
+        await message.answer("Распознаю музыку по ссылке…")
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "video"
+            clip = Path(folder) / "clip.mp3"
+            if not await download_public_video(url, source):
+                await message.answer("Не удалось открыть ролик по ссылке. Пришли видео файлом.")
+                return
+            try:
+                if not await extract_audio(source, clip):
+                    await message.answer("Не удалось извлечь звук из ролика. Попробуй другой ролик.")
+                    return
+                track = await identify_track(clip)
+            except (aiohttp.ClientError, OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                logger.warning("Link recognition failed (%s)", type(exc).__name__)
+                await message.answer("Сервис распознавания сейчас недоступен. Попробуй позже.")
+                return
+
+    await send_recognized_track(message, track)
+
+
+async def download_public_video(url: str, destination: Path) -> bool:
+    try:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-plugin-dirs",
+            "--use-extractors", "TikTok,vm[.]tiktok,Instagram",
+            "--no-playlist", "--playlist-items", "1", "--max-filesize", "20M",
+            "--socket-timeout", "10", "--retries", "0", "--extractor-retries", "0",
+            "--no-part", "--no-progress",
+            "-f", "bestaudio[protocol^=http]/worst[acodec!=none][protocol^=http]",
+            "-o", str(destination), "--", url,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            return (
+                await asyncio.wait_for(process.wait(), timeout=35) == 0
+                and destination.is_file()
+                and 0 < destination.stat().st_size <= 20_000_000
+            )
+        finally:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+    except (OSError, TimeoutError) as exc:
+        logger.warning("Video link download failed (%s)", type(exc).__name__)
+        return False
+
+
+async def send_recognized_track(message: Message, track):
     if not track:
         await message.answer("Песню не удалось распознать. Пришли другой фрагмент с отчётливой музыкой.")
         return
