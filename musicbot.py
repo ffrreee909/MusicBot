@@ -9,17 +9,43 @@ from urllib.parse import quote
 from tempfile import TemporaryDirectory
 
 import aiohttp
-from aiogram import Bot, Dispatcher, F
+from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import CommandStart
 from aiogram.types import LinkPreviewOptions, Message
 from shazamio import Shazam
+
+from rate_limit import RateLimit
 
 dp = Dispatcher()
 logger = logging.getLogger(__name__)
 sources = ("Apple Music", "Deezer")
 no_preview = LinkPreviewOptions(is_disabled=True)
 recognition_slots = asyncio.Semaphore(2)
+
+
+class LimitRequests(BaseMiddleware):
+    def __init__(self):
+        self.rate_limit = RateLimit(per_user=6, total=60)
+        self.active_users = set()
+
+    async def __call__(self, handler, event, data):
+        sender = event.from_user
+        user_id = sender.id if sender else event.chat.id
+        if (sender and sender.is_bot) or not self.rate_limit.allow(user_id):
+            return
+        if user_id in self.active_users or len(self.active_users) >= 8:
+            return
+        self.active_users.add(user_id)
+        try:
+            return await handler(event, data)
+        finally:
+            self.active_users.discard(user_id)
+
+
+limits = LimitRequests()
+dp.message.middleware(limits)
+dp.business_message.middleware(limits)
 
 
 @dp.message(CommandStart())
@@ -201,6 +227,10 @@ async def recognize_media(message: Message, bot: Bot):
     if media.file_size and media.file_size > 20_000_000:
         await message.answer("Файл слишком большой. Отправь фрагмент размером до 20 МБ.")
         return
+    if recognition_slots.locked():
+        if not message.business_connection_id:
+            await message.answer("Распознавание сейчас занято. Попробуй чуть позже.")
+        return
     async with recognition_slots:
         await message.answer("Распознаю музыку…")
         try:
@@ -229,7 +259,8 @@ async def recognize_media(message: Message, bot: Bot):
 
 async def extract_audio(source: Path, clip: Path):
     process = await asyncio.create_subprocess_exec(
-        "ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(source),
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
+        "-i", str(source),
         "-map", "0:a:0", "-t", "12", "-ac", "1", "-ar", "22050",
         "-b:a", "64k", str(clip),
         stdin=asyncio.subprocess.DEVNULL,
