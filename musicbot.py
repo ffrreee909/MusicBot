@@ -16,6 +16,7 @@ from aiogram.types import KeyboardButton, LinkPreviewOptions, Message, ReplyKeyb
 from shazamio import Shazam
 
 from rate_limit import RateLimit
+from user_stats import STATS_BUTTON, UserStats, is_stats_owner
 
 dp = Dispatcher()
 logger = logging.getLogger(__name__)
@@ -28,6 +29,14 @@ CONTROL_KEYBOARD = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=START_BUTT
 paused = set()
 direct_jobs = {}
 control_limit = RateLimit(per_user=6, total=60)
+stats = UserStats("MusicBot")
+
+
+def control_keyboard(user_id):
+    if is_stats_owner(user_id):
+        return ReplyKeyboardMarkup(keyboard=[*CONTROL_KEYBOARD.keyboard, [KeyboardButton(text=STATS_BUTTON)]],
+                                   resize_keyboard=True, is_persistent=True)
+    return CONTROL_KEYBOARD
 
 
 class LimitRequests(BaseMiddleware):
@@ -43,12 +52,16 @@ class LimitRequests(BaseMiddleware):
         direct = event.chat.type == "private" and not event.business_connection_id
         text = event.text or ""
         command = text.split(maxsplit=1)[0].split("@", 1)[0] if text else ""
+        if direct and sender and command != "/stats" and text != STATS_BUTTON:
+            stats.observe(sender.id, data["bot"].token)
+        if direct and (command == "/stats" or text == STATS_BUTTON):
+            return await handler(event, data)
         if direct and (text in (START_BUTTON, STOP_BUTTON) or command in ("/start", "/stop")):
             return await handler(event, data)
         if not self.rate_limit.allow(user_id):
             return
         if direct and user_id in paused:
-            await event.answer('Бот на паузе. Нажми «Старт».', reply_markup=CONTROL_KEYBOARD)
+            await event.answer('Бот на паузе. Нажми «Старт».', reply_markup=control_keyboard(user_id))
             return
         if user_id in self.active_users or len(self.active_users) >= 8:
             return
@@ -69,6 +82,13 @@ dp.message.middleware(limits)
 dp.business_message.middleware(limits)
 
 
+@dp.message(F.chat.type == "private", Command("stats"))
+@dp.message(F.chat.type == "private", F.text == STATS_BUTTON)
+async def show_stats(message: Message):
+    if message.from_user and stats.allow_report(message.from_user.id):
+        await message.answer(await stats.report(message.from_user.id))
+
+
 @dp.message(CommandStart())
 @dp.message(F.chat.type == "private", F.text == START_BUTTON)
 async def start(message: Message):
@@ -78,12 +98,12 @@ async def start(message: Message):
         if not control_limit.allow(message.from_user.id):
             return
         if message.text == START_BUTTON:
-            await message.answer('Бот активен.', reply_markup=CONTROL_KEYBOARD)
+            await message.answer('Бот активен.', reply_markup=control_keyboard(message.chat.id))
             return
     await message.answer(
         "Отправь название песни, аудио, голосовое сообщение или видео. "
         "Для распознавания звуковой отпечаток отправляется в Shazam.",
-        reply_markup=CONTROL_KEYBOARD if direct else None,
+        reply_markup=control_keyboard(message.chat.id) if direct else None,
     )
 
 
@@ -99,7 +119,7 @@ async def stop(message: Message):
         task.cancel()
     if not control_limit.allow(user_id):
         return
-    await message.answer('Бот на паузе. Нажми «Старт», чтобы продолжить.', reply_markup=CONTROL_KEYBOARD)
+    await message.answer('Бот на паузе. Нажми «Старт», чтобы продолжить.', reply_markup=control_keyboard(user_id))
 
 
 def normalize(text):
