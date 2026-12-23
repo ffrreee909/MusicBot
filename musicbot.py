@@ -11,8 +11,8 @@ from tempfile import TemporaryDirectory
 import aiohttp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import CommandStart
-from aiogram.types import LinkPreviewOptions, Message
+from aiogram.filters import Command, CommandStart
+from aiogram.types import KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup
 from shazamio import Shazam
 
 from rate_limit import RateLimit
@@ -22,6 +22,12 @@ logger = logging.getLogger(__name__)
 sources = ("Apple Music", "Deezer")
 no_preview = LinkPreviewOptions(is_disabled=True)
 recognition_slots = asyncio.Semaphore(2)
+START_BUTTON = "▶️ Старт"
+STOP_BUTTON = "⏹ Стоп"
+CONTROL_KEYBOARD = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=START_BUTTON), KeyboardButton(text=STOP_BUTTON)]], resize_keyboard=True, is_persistent=True)
+paused = set()
+direct_jobs = {}
+control_limit = RateLimit(per_user=6, total=60)
 
 
 class LimitRequests(BaseMiddleware):
@@ -32,14 +38,29 @@ class LimitRequests(BaseMiddleware):
     async def __call__(self, handler, event, data):
         sender = event.from_user
         user_id = sender.id if sender else event.chat.id
-        if (sender and sender.is_bot) or not self.rate_limit.allow(user_id):
+        if sender and sender.is_bot:
+            return
+        direct = event.chat.type == "private" and not event.business_connection_id
+        text = event.text or ""
+        command = text.split(maxsplit=1)[0].split("@", 1)[0] if text else ""
+        if direct and (text in (START_BUTTON, STOP_BUTTON) or command in ("/start", "/stop")):
+            return await handler(event, data)
+        if not self.rate_limit.allow(user_id):
+            return
+        if direct and user_id in paused:
+            await event.answer('Бот на паузе. Нажми «Старт».', reply_markup=CONTROL_KEYBOARD)
             return
         if user_id in self.active_users or len(self.active_users) >= 8:
             return
         self.active_users.add(user_id)
+        task = asyncio.current_task()
+        if direct:
+            direct_jobs[user_id] = task
         try:
             return await handler(event, data)
         finally:
+            if direct_jobs.get(user_id) is task:
+                direct_jobs.pop(user_id, None)
             self.active_users.discard(user_id)
 
 
@@ -49,11 +70,36 @@ dp.business_message.middleware(limits)
 
 
 @dp.message(CommandStart())
+@dp.message(F.chat.type == "private", F.text == START_BUTTON)
 async def start(message: Message):
+    direct = message.chat.type == "private" and not message.business_connection_id
+    if direct and message.from_user:
+        paused.discard(message.from_user.id)
+        if not control_limit.allow(message.from_user.id):
+            return
+        if message.text == START_BUTTON:
+            await message.answer('Бот активен.', reply_markup=CONTROL_KEYBOARD)
+            return
     await message.answer(
         "Отправь название песни, аудио, голосовое сообщение или видео. "
-        "Для распознавания звуковой отпечаток отправляется в Shazam."
+        "Для распознавания звуковой отпечаток отправляется в Shazam.",
+        reply_markup=CONTROL_KEYBOARD if direct else None,
     )
+
+
+@dp.message(F.chat.type == "private", Command("stop"))
+@dp.message(F.chat.type == "private", F.text == STOP_BUTTON)
+async def stop(message: Message):
+    if not message.from_user or message.business_connection_id:
+        return
+    user_id = message.from_user.id
+    paused.add(user_id)
+    task = direct_jobs.get(user_id)
+    if task is not None and not task.done():
+        task.cancel()
+    if not control_limit.allow(user_id):
+        return
+    await message.answer('Бот на паузе. Нажми «Старт», чтобы продолжить.', reply_markup=CONTROL_KEYBOARD)
 
 
 def normalize(text):
