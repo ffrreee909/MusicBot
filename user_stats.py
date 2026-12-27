@@ -28,6 +28,7 @@ ON CONFLICT (bot_name, user_key) DO UPDATE SET
 """
 MAX_PENDING = 4096
 STATS_BUTTON = "📊 Статистика"
+CONTROL_BUTTONS = {"▶️ Старт", "⏹ Стоп", STATS_BUTTON}
 
 
 def is_stats_owner(user_id):
@@ -36,11 +37,16 @@ def is_stats_owner(user_id):
 
 
 def owner_keyboard(chat_id, keyboard):
-    if not is_stats_owner(chat_id):
-        return keyboard
-    from telegram import ReplyKeyboardMarkup
-    return ReplyKeyboardMarkup([*keyboard.keyboard, [STATS_BUTTON]],
-                               resize_keyboard=True, is_persistent=True)
+    from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove
+    if is_stats_owner(chat_id):
+        return ReplyKeyboardMarkup([*keyboard.keyboard, [STATS_BUTTON]],
+                                   resize_keyboard=True, is_persistent=True)
+    rows = [[button for button in row if button.text not in CONTROL_BUTTONS]
+            for row in keyboard.keyboard]
+    rows = [row for row in rows if row]
+    if rows:
+        return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+    return ReplyKeyboardRemove()
 
 
 class UserStats:

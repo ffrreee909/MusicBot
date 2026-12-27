@@ -12,7 +12,7 @@ import aiohttp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
-from aiogram.types import KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup
+from aiogram.types import KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from shazamio import Shazam
 
 from rate_limit import RateLimit
@@ -36,7 +36,7 @@ def control_keyboard(user_id):
     if is_stats_owner(user_id):
         return ReplyKeyboardMarkup(keyboard=[*CONTROL_KEYBOARD.keyboard, [KeyboardButton(text=STATS_BUTTON)]],
                                    resize_keyboard=True, is_persistent=True)
-    return CONTROL_KEYBOARD
+    return ReplyKeyboardRemove(remove_keyboard=True)
 
 
 class LimitRequests(BaseMiddleware):
@@ -113,6 +113,10 @@ async def stop(message: Message):
     if not message.from_user or message.business_connection_id:
         return
     user_id = message.from_user.id
+    if not is_stats_owner(user_id):
+        if control_limit.allow(user_id):
+            await message.answer('Эта кнопка доступна владельцу.', reply_markup=control_keyboard(user_id))
+        return
     paused.add(user_id)
     task = direct_jobs.get(user_id)
     if task is not None and not task.done():

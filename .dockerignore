@@ -2,4 +2,5 @@
 !Dockerfile
 !musicbot.py
 !rate_limit.py
+!user_stats.py
 !requirements.txt
