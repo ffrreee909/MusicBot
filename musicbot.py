@@ -9,6 +9,7 @@ import unicodedata
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 import aiohttp
 import psycopg
@@ -26,6 +27,8 @@ logger = logging.getLogger(__name__)
 sources = ("Apple Music", "Deezer")
 no_preview = LinkPreviewOptions(is_disabled=True)
 recognition_slots = asyncio.Semaphore(2)
+tiktok_metadata_lock = asyncio.Lock()
+tiktok_next_request = 0.0
 START_BUTTON = "▶️ Старт"
 STOP_BUTTON = "⏹ Стоп"
 CONTROL_KEYBOARD = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=START_BUTTON), KeyboardButton(text=STOP_BUTTON)]], resize_keyboard=True, is_persistent=True)
@@ -104,7 +107,7 @@ async def start(message: Message):
             await message.answer('Бот активен.', reply_markup=control_keyboard(message.chat.id))
             return
     await message.answer(
-        "Отправь название песни, аудио, голосовое сообщение или видео. "
+        "Отправь название песни, ссылку на TikTok, YouTube, Spotify или SoundCloud, аудио, голосовое сообщение или видео. "
         "Для распознавания звуковой отпечаток отправляется в Shazam. "
         "Чтобы сохранить полный аудиофайл в своей медиатеке, отправь его с подписью /saveaudio. "
         "Подпись /audio к видео извлечёт звук всего присланного видео.",
@@ -380,6 +383,52 @@ async def search_links(query, artist=None, title=None, tracks=()):
     )
 
 
+TIKTOK_HOSTS = {"tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"}
+
+
+def tiktok_public_url(query):
+    try:
+        url = urlsplit(query)
+    except ValueError:
+        return None
+    host = url.netloc.lower()
+    if url.scheme not in {"http", "https"} or host not in TIKTOK_HOSTS:
+        return None
+    path = url.path
+    if host in {"vm.tiktok.com", "vt.tiktok.com"}:
+        valid = re.fullmatch(r"/[A-Za-z0-9_-]+/?", path)
+    else:
+        valid = re.fullmatch(r"/@[A-Za-z0-9_.-]+/(?:video|photo)/\d+/?|/t/[A-Za-z0-9_-]+/?", path)
+    return f"https://{host}{path}" if valid else None
+
+
+async def resolve_tiktok_track(url):
+    global tiktok_next_request
+    try:
+        async with tiktok_metadata_lock:
+            await asyncio.sleep(max(0.0, tiktok_next_request - monotonic()))
+            tiktok_next_request = monotonic() + 1.1
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12), trust_env=True) as session:
+            async with session.get("https://www.tikwm.com/api/", params={"url": url}) as response:
+                response.raise_for_status()
+                payload = await response.json(content_type=None)
+        if payload.get("code") != 0:
+            return None
+        music = (payload.get("data") or {}).get("music_info") or {}
+        title, artist = music.get("title"), music.get("author")
+        if not isinstance(title, str) or not title.strip():
+            return None
+        title = title.strip()[:150]
+        if normalize(title).startswith(("original sound", "original audio")) or normalize(title) in {"sound", "audio"}:
+            return None
+        artist = artist.strip()[:150] if isinstance(artist, str) else ""
+        if music.get("original") or not artist:
+            return {"title": title, "artist": artist, "original": True}
+        return {"title": title, "artist": artist, "original": False}
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, AttributeError):
+        return None
+
+
 async def resolve_music_link(query):
     try:
         parsed = urlsplit(query)
@@ -418,16 +467,34 @@ async def resolve_music_link(query):
 
 @dp.message(F.text)
 async def music(message: Message, bot: Bot):
-    query = message.text.strip()[:200]
+    query = message.text.strip()
     if not query:
         return
     await message.answer("Ищу музыку...")
     if query.startswith(("https://", "http://")):
-        if not (resolved := await resolve_music_link(query)):
+        link = query.split()[0][:2000]
+        if tiktok_url := tiktok_public_url(link):
+            track = await resolve_tiktok_track(tiktok_url)
+            if not track:
+                await message.answer("TikTok не указал название музыки или сервис временно недоступен. "
+                                     "Пришли видео файлом, и я попробую распознать звук.")
+                return
+            title, artist = track["title"], track["artist"]
+            if track["original"]:
+                heading = f"Звук TikTok: {title}"
+                if artist:
+                    heading += f" (автор загрузки: {artist})"
+                await send_search_results(message, title, heading=heading, bot=bot)
+            else:
+                name = f"{artist} — {title}"
+                await send_search_results(message, name, heading=f"Трек в TikTok: {name}",
+                                          artist=artist, title=title, bot=bot)
+            return
+        if not (resolved := await resolve_music_link(link)):
             await message.answer("Не удалось получить название по ссылке. Напиши исполнителя и название трека.")
             return
         query = resolved
-    await send_search_results(message, query, bot=bot)
+    await send_search_results(message, query[:200], bot=bot)
 
 
 async def send_search_results(message: Message, query: str, heading: str = "", *, artist=None, title=None, bot=None):
