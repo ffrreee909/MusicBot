@@ -309,6 +309,14 @@ async def send_search_results(message: Message, query: str, heading: str = "", *
     else:
         results, tracks = await search_sources(query)
         platform_links = await search_links(query, tracks=tracks)
+        if not heading:
+            expected = normalize(query)
+            if match := next(((artist, title) for artist, title in tracks if expected in {
+                normalize(title), normalize(f"{artist} {title}"), normalize(f"{title} {artist}"),
+            }), None):
+                heading = f"Найдено: {match[0]} — {match[1]}"
+            elif match_artist := next((artist for artist, _ in tracks if normalize(artist) == expected), None):
+                heading = f"Исполнитель: {match_artist}"
     results.append(platform_links)
     if heading:
         results.insert(0, f"<b>{html.escape(heading)}</b>")
