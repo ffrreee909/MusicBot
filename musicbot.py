@@ -5,7 +5,7 @@ import os
 import re
 import unicodedata
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from tempfile import TemporaryDirectory
 
 import aiohttp
@@ -147,6 +147,7 @@ async def search(session, source, query, exact=False):
 
         rows = data.get("results", []) if source == "Apple Music" else data.get("data", [])
         links = []
+        tracks = []
         for track in rows:
             title = track.get("trackName") or track.get("title") or ""
             artist = track.get("artistName") or track.get("artist", {}).get("name", "")
@@ -162,12 +163,14 @@ async def search(session, source, query, exact=False):
             entry = f'<a href="{html.escape(link, quote=True)}">{label}</a>'
             if entry not in links:
                 links.append(entry)
+                if artist and title:
+                    tracks.append((artist, title))
 
         if links:
-            return source + ":\n" + "\n".join(links[:3 if exact else 5])
-        return "" if exact else source + ":\nНичего не найдено"
+            return source + ":\n" + "\n".join(links[:3 if exact else 5]), tracks
+        return ("" if exact else source + ":\nНичего не найдено"), []
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-        return "" if exact else source + ": источник временно недоступен"
+        return ("" if exact else source + ": источник временно недоступен"), []
 
 
 async def search_sources(query, exact=False):
@@ -177,15 +180,119 @@ async def search_sources(query, exact=False):
         results = await asyncio.gather(
             *(search(session, source, query, exact=exact) for source in sources)
         )
-    return [result for result in results if result]
+    tracks = list(dict.fromkeys(track for _, rows in results for track in rows))
+    return [result for result, _ in results if result], tracks
 
 
-def search_links(query):
+def soundcloud_track_url(value):
+    if not isinstance(value, str):
+        return None
+    url = urlsplit(value)
+    parts = url.path.strip("/").split("/")
+    if (url.scheme != "https" or url.netloc != "soundcloud.com" or len(parts) != 2
+            or parts[0] in {"search", "discover", "charts", "you", "stations"}
+            or not all(re.fullmatch(r"[A-Za-z0-9_-]+", part) for part in parts)):
+        return None
+    return f"https://soundcloud.com/{parts[0]}/{parts[1]}"
+
+
+def soundcloud_slug(value):
+    ascii_text = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
+    return "-".join(re.findall(r"[a-z0-9]+", ascii_text.lower()))
+
+
+async def verify_soundcloud(session, url, query, artist, title):
+    if not soundcloud_track_url(url):
+        return None
+    try:
+        async with session.get("https://soundcloud.com/oembed", params={"format": "json", "url": url}) as response:
+            if response.status != 200:
+                return None
+            data = await response.json(content_type=None)
+        author = data.get("author_name") or ""
+        display_title = data.get("title") or ""
+        suffix = f" by {author}"
+        if author and display_title.casefold().endswith(suffix.casefold()):
+            display_title = display_title[:-len(suffix)]
+        credited = normalize(f"{author} {display_title}")
+        title_credit = normalize(display_title)
+        if artist and title:
+            exact = normalize(f"{artist} {title}")
+            valid = credited == exact or title_credit == exact or (
+                normalize(author) == normalize(artist) and title_credit == normalize(title)
+            )
+        else:
+            expected = normalize(query)
+            valid = expected in {credited, title_credit}
+        return url if valid else None
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, AttributeError):
+        return None
+
+
+async def soundcloud_candidates(session, query):
+    try:
+        async with session.get("https://openwhyd.org/search", params={"context": "addTrack", "q": query}) as response:
+            response.raise_for_status()
+            rows = await response.json(content_type=None)
+        if not isinstance(rows, list):
+            return []
+        links = []
+        for row in rows:
+            if not isinstance(row, dict) or normalize(row.get("name") or "") != normalize(query):
+                continue
+            identifier = row.get("eId") or ""
+            if identifier.startswith("/sc/"):
+                url = soundcloud_track_url("https://soundcloud.com/" + identifier[4:].split("#", 1)[0])
+                if url and url not in links:
+                    links.append(url)
+        return links[:3]
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, AttributeError):
+        return []
+
+
+async def find_soundcloud(query, artist=None, title=None):
+    if not (artist and title) and " — " in query:
+        artist, title = query.split(" — ", 1)
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6), trust_env=True) as session:
+        guessed = []
+        if artist and title:
+            artist_slug, title_slug = soundcloud_slug(artist), soundcloud_slug(title)
+            if artist_slug and title_slug:
+                for handle in dict.fromkeys((artist_slug.replace("-", ""), artist_slug)):
+                    guessed.append(f"https://soundcloud.com/{handle}/{title_slug}")
+        verified = await asyncio.gather(*(verify_soundcloud(session, url, query, artist, title) for url in guessed))
+        if result := next((url for url in verified if url), None):
+            return result
+        candidates = await soundcloud_candidates(session, query)
+        verified = await asyncio.gather(*(verify_soundcloud(session, url, query, artist, title) for url in candidates))
+        return next((url for url in verified if url), None)
+
+
+async def search_links(query, artist=None, title=None, tracks=()):
     encoded = quote(query, safe="")
+    if artist and title:
+        soundcloud = await find_soundcloud(query, artist, title)
+        soundcloud_link = (f'<a href="{html.escape(soundcloud, quote=True)}">SoundCloud</a>'
+                           if soundcloud else "SoundCloud: трек не подтверждён")
+    else:
+        expected = normalize(query)
+        matches = [(artist, title) for artist, title in tracks if expected in {
+            normalize(artist), normalize(title), normalize(f"{artist} {title}"),
+            normalize(f"{title} {artist}"),
+        }]
+        candidates = (matches or list(tracks))[:3]
+        links = await asyncio.gather(*(find_soundcloud(f"{artist} — {title}", artist, title)
+                                       for artist, title in candidates))
+        entries = [f'<a href="{html.escape(url, quote=True)}">{html.escape(artist)} — {html.escape(title)}</a>'
+                   for (artist, title), url in zip(candidates, links) if url]
+        if not entries:
+            if fallback := await find_soundcloud(query):
+                entries = [f'<a href="{html.escape(fallback, quote=True)}">{html.escape(query)}</a>']
+        soundcloud_link = ("SoundCloud:\n" + "\n".join(dict.fromkeys(entries))
+                           if entries else "SoundCloud: трек не подтверждён")
     return (
         f'<a href="https://www.youtube.com/results?search_query={encoded}">Поиск YouTube</a>'
-        f' | <a href="https://soundcloud.com/search?q={encoded}">SoundCloud</a>'
-        f' | <a href="https://open.spotify.com/search/{encoded}">Spotify</a>'
+        f' | <a href="https://open.spotify.com/search/{encoded}">Spotify</a>\n{soundcloud_link}'
     )
 
 
@@ -198,9 +305,13 @@ async def music(message: Message):
     await send_search_results(message, query)
 
 
-async def send_search_results(message: Message, query: str, heading: str = ""):
-    results = await search_sources(query)
-    results.append(search_links(query))
+async def send_search_results(message: Message, query: str, heading: str = "", *, artist=None, title=None):
+    if artist and title:
+        (results, _), platform_links = await asyncio.gather(search_sources(query), search_links(query, artist, title))
+    else:
+        results, tracks = await search_sources(query)
+        platform_links = await search_links(query, tracks=tracks)
+    results.append(platform_links)
     if heading:
         results.insert(0, f"<b>{html.escape(heading)}</b>")
     await message.answer(
@@ -253,9 +364,9 @@ async def music_for_contact(message: Message, bot: Bot):
         if not await can_reply_to_contact(message, bot):
             return
 
-        results = await search_sources(query, exact=True)
+        results, tracks = await search_sources(query, exact=True)
         if results:
-            results.append(search_links(query))
+            results.append(await search_links(query, tracks=tracks))
             await bot.send_message(
                 chat_id=message.chat.id,
                 business_connection_id=message.business_connection_id,
@@ -324,7 +435,7 @@ async def recognize_media(message: Message, bot: Bot):
         await message.answer("Песню не удалось распознать. Пришли другой фрагмент с отчётливой музыкой.")
         return
     name = f"{track['artist']} — {track['title']}"[:200]
-    await send_search_results(message, name, heading=f"Распознано: {name}")
+    await send_search_results(message, name, heading=f"Распознано: {name}", artist=track["artist"], title=track["title"])
 
 
 async def extract_audio(source: Path, clip: Path):
