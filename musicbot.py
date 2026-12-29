@@ -1,5 +1,7 @@
 import asyncio
 import html
+import hashlib
+import hmac
 import logging
 import os
 import re
@@ -9,10 +11,11 @@ from urllib.parse import quote, urlsplit
 from tempfile import TemporaryDirectory
 
 import aiohttp
+import psycopg
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
-from aiogram.types import KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from aiogram.types import FSInputFile, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from shazamio import Shazam
 
 from rate_limit import RateLimit
@@ -102,7 +105,9 @@ async def start(message: Message):
             return
     await message.answer(
         "Отправь название песни, аудио, голосовое сообщение или видео. "
-        "Для распознавания звуковой отпечаток отправляется в Shazam.",
+        "Для распознавания звуковой отпечаток отправляется в Shazam. "
+        "Чтобы сохранить полный аудиофайл в своей медиатеке, отправь его с подписью /saveaudio. "
+        "Подпись /audio к видео извлечёт звук всего присланного видео.",
         reply_markup=control_keyboard(message.chat.id) if direct else None,
     )
 
@@ -129,6 +134,87 @@ async def stop(message: Message):
 def normalize(text):
     text = unicodedata.normalize("NFKC", text).casefold()
     return " ".join(re.findall(r"[^\W_]+", text))
+
+
+LIBRARY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS music_library (
+    user_key text NOT NULL,
+    artist_key text NOT NULL,
+    title_key text NOT NULL,
+    artist text NOT NULL,
+    title text NOT NULL,
+    file_id text NOT NULL,
+    PRIMARY KEY (user_key, artist_key, title_key)
+)
+"""
+
+
+def library_user_key(user_id, token):
+    return hmac.new(token.encode(), str(user_id).encode(), hashlib.sha256).hexdigest()
+
+
+async def save_library_track(user_id, token, artist, title, file_id):
+    if not stats.database_url:
+        return False
+    key = library_user_key(user_id, token)
+    try:
+        async with await stats.connect() as connection:
+            await connection.execute(LIBRARY_SCHEMA)
+            await connection.execute(
+                "INSERT INTO music_library (user_key, artist_key, title_key, artist, title, file_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (user_key, artist_key, title_key) "
+                "DO UPDATE SET artist=EXCLUDED.artist, title=EXCLUDED.title, file_id=EXCLUDED.file_id",
+                (key, normalize(artist), normalize(title), artist, title, file_id),
+            )
+        return True
+    except (psycopg.Error, OSError) as error:
+        logger.warning("Library storage unavailable (%s)", type(error).__name__)
+        return False
+
+
+async def find_library_tracks(user_id, token, query, artist=None, title=None):
+    if not stats.database_url:
+        return []
+    key = library_user_key(user_id, token)
+    expected = normalize(query)
+    try:
+        async with await stats.connect() as connection:
+            await connection.execute(LIBRARY_SCHEMA)
+            if artist and title:
+                cursor = await connection.execute(
+                    "SELECT artist,title,file_id FROM music_library WHERE user_key=%s AND artist_key=%s AND title_key=%s",
+                    (key, normalize(artist), normalize(title)),
+                )
+            else:
+                cursor = await connection.execute(
+                    "SELECT artist,title,file_id FROM music_library WHERE user_key=%s AND "
+                    "(artist_key=%s OR title_key=%s OR artist_key || ' ' || title_key=%s OR "
+                    "title_key || ' ' || artist_key=%s) ORDER BY artist_key,title_key LIMIT 3",
+                    (key, expected, expected, expected, expected),
+                )
+            return await cursor.fetchall()
+    except (psycopg.Error, OSError) as error:
+        logger.warning("Library lookup unavailable (%s)", type(error).__name__)
+        return []
+
+
+@dp.message(F.chat.type == "private", F.audio, F.caption.startswith("/saveaudio"))
+async def save_audio(message: Message, bot: Bot):
+    if not message.from_user or message.business_connection_id:
+        return
+    audio = message.audio
+    caption = (message.caption or "").removeprefix("/saveaudio").strip()
+    artist, title = audio.performer or "", audio.title or ""
+    if " — " in caption:
+        artist, title = caption.split(" — ", 1)
+    artist, title = artist.strip()[:150], title.strip()[:150]
+    if not artist or not title or not normalize(artist) or not normalize(title):
+        await message.answer("Добавь подпись: /saveaudio Исполнитель — Название")
+        return
+    if await save_library_track(message.from_user.id, bot.token, artist, title, audio.file_id):
+        await message.answer(f"Сохранено в твоей медиатеке: {artist} — {title}")
+    else:
+        await message.answer("Медиатека временно недоступна. Попробуй позже.")
 
 
 async def search(session, source, query, exact=False):
@@ -294,16 +380,57 @@ async def search_links(query, artist=None, title=None, tracks=()):
     )
 
 
+async def resolve_music_link(query):
+    try:
+        parsed = urlsplit(query)
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    endpoints = {
+        "youtube.com": "https://www.youtube.com/oembed",
+        "www.youtube.com": "https://www.youtube.com/oembed",
+        "music.youtube.com": "https://www.youtube.com/oembed",
+        "youtu.be": "https://www.youtube.com/oembed",
+        "soundcloud.com": "https://soundcloud.com/oembed",
+        "www.soundcloud.com": "https://soundcloud.com/oembed",
+        "open.spotify.com": "https://open.spotify.com/oembed",
+    }
+    if not (endpoint := endpoints.get(parsed.netloc.lower())):
+        return None
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8), trust_env=True) as session:
+            async with session.get(endpoint, params={"url": query, "format": "json"}) as response:
+                response.raise_for_status()
+                details = await response.json(content_type=None)
+        title = details.get("title")
+        if isinstance(title, str) and title.strip():
+            author = details.get("author_name") or ""
+            if endpoint == "https://soundcloud.com/oembed" and author and title.endswith(f" by {author}"):
+                title = title[:-len(f" by {author}")]
+                if " - " not in title and " — " not in title:
+                    title = f"{author} — {title}"
+            return title.strip()[:200]
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, AttributeError):
+        pass
+    return None
+
+
 @dp.message(F.text)
-async def music(message: Message):
+async def music(message: Message, bot: Bot):
     query = message.text.strip()[:200]
     if not query:
         return
     await message.answer("Ищу музыку...")
-    await send_search_results(message, query)
+    if query.startswith(("https://", "http://")):
+        if not (resolved := await resolve_music_link(query)):
+            await message.answer("Не удалось получить название по ссылке. Напиши исполнителя и название трека.")
+            return
+        query = resolved
+    await send_search_results(message, query, bot=bot)
 
 
-async def send_search_results(message: Message, query: str, heading: str = "", *, artist=None, title=None):
+async def send_search_results(message: Message, query: str, heading: str = "", *, artist=None, title=None, bot=None):
     if artist and title:
         (results, _), platform_links = await asyncio.gather(search_sources(query), search_links(query, artist, title))
     else:
@@ -323,6 +450,15 @@ async def send_search_results(message: Message, query: str, heading: str = "", *
     await message.answer(
         "\n\n".join(results), parse_mode="HTML", link_preview_options=no_preview
     )
+    if bot and message.chat.type == "private" and message.from_user and not message.business_connection_id:
+        saved = await find_library_tracks(message.from_user.id, bot.token, query, artist, title)
+        for saved_artist, saved_title, file_id in saved:
+            try:
+                await message.answer_audio(file_id, title=saved_title, performer=saved_artist,
+                                           caption="Полный аудиофайл из твоей медиатеки")
+            except TelegramAPIError as error:
+                logger.warning("Saved audio unavailable (%s)", type(error).__name__)
+                await message.answer("Сохранённый аудиофайл временно недоступен. Отправь его заново с /saveaudio.")
 
 
 def is_contact_message(message: Message) -> bool:
@@ -387,6 +523,36 @@ async def music_for_contact(message: Message, bot: Bot):
 media_filter = F.audio | F.voice | F.video | F.video_note | F.document
 
 
+@dp.message(F.chat.type == "private", media_filter, F.caption == "/audio")
+async def extract_full_uploaded_audio(message: Message, bot: Bot):
+    if message.business_connection_id:
+        return
+    media = message.audio or message.voice or message.video or message.video_note or message.document
+    if not media or (media.file_size and media.file_size > 20_000_000):
+        await message.answer("Отправь видео или аудио размером до 20 МБ.")
+        return
+    if recognition_slots.locked():
+        await message.answer("Обработка занята. Попробуй немного позже.")
+        return
+    async with recognition_slots:
+        try:
+            with TemporaryDirectory() as folder:
+                source = Path(folder) / "upload"
+                output = Path(folder) / "audio.mp3"
+                await bot.download(media, destination=source, timeout=45)
+                if not await extract_audio(source, output, full=True):
+                    await message.answer("Не удалось извлечь звук из файла.")
+                    return
+                if output.stat().st_size > 49_000_000:
+                    await message.answer("Аудиофайл больше допустимого размера Telegram.")
+                    return
+                await message.answer_audio(FSInputFile(output), title="Звук исходного файла",
+                                           caption="Весь звук из отправленного тобой файла")
+        except (FileNotFoundError, aiohttp.ClientError, TelegramAPIError, TimeoutError, ValueError, OSError) as error:
+            logger.warning("Full audio extraction failed (%s)", type(error).__name__)
+            await message.answer("Не удалось обработать файл. Попробуй позже.")
+
+
 @dp.business_message(media_filter, F.chat.type == "private")
 async def recognize_contact_media(message: Message, bot: Bot):
     if not is_contact_message(message):
@@ -441,21 +607,23 @@ async def recognize_media(message: Message, bot: Bot):
         await message.answer("Песню не удалось распознать. Пришли другой фрагмент с отчётливой музыкой.")
         return
     name = f"{track['artist']} — {track['title']}"[:200]
-    await send_search_results(message, name, heading=f"Распознано: {name}", artist=track["artist"], title=track["title"])
+    await send_search_results(message, name, heading=f"Распознано: {name}", artist=track["artist"], title=track["title"], bot=bot)
 
 
-async def extract_audio(source: Path, clip: Path):
+async def extract_audio(source: Path, clip: Path, *, full=False):
+    options = ["-ac", "2", "-b:a", "128k", "-fs", "50000000"] if full else [
+        "-t", "12", "-ac", "1", "-ar", "22050", "-b:a", "64k",
+    ]
     process = await asyncio.create_subprocess_exec(
         "ffmpeg", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
         "-i", str(source),
-        "-map", "0:a:0", "-t", "12", "-ac", "1", "-ar", "22050",
-        "-b:a", "64k", str(clip),
+        "-map", "0:a:0", *options, str(clip),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
     )
     try:
-        return await asyncio.wait_for(process.wait(), timeout=25) == 0 and clip.stat().st_size > 0
+        return await asyncio.wait_for(process.wait(), timeout=120 if full else 25) == 0 and clip.stat().st_size > 0
     finally:
         if process.returncode is None:
             try:
