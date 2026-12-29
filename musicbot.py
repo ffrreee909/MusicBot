@@ -270,10 +270,9 @@ async def find_soundcloud(query, artist=None, title=None):
 
 async def search_links(query, artist=None, title=None, tracks=()):
     encoded = quote(query, safe="")
+    soundcloud = None
     if artist and title:
         soundcloud = await find_soundcloud(query, artist, title)
-        soundcloud_link = (f'<a href="{html.escape(soundcloud, quote=True)}">SoundCloud</a>'
-                           if soundcloud else "SoundCloud: трек не подтверждён")
     else:
         expected = normalize(query)
         matches = [(artist, title) for artist, title in tracks if expected in {
@@ -283,16 +282,15 @@ async def search_links(query, artist=None, title=None, tracks=()):
         candidates = (matches or list(tracks))[:3]
         links = await asyncio.gather(*(find_soundcloud(f"{artist} — {title}", artist, title)
                                        for artist, title in candidates))
-        entries = [f'<a href="{html.escape(url, quote=True)}">{html.escape(artist)} — {html.escape(title)}</a>'
-                   for (artist, title), url in zip(candidates, links) if url]
-        if not entries:
-            if fallback := await find_soundcloud(query):
-                entries = [f'<a href="{html.escape(fallback, quote=True)}">{html.escape(query)}</a>']
-        soundcloud_link = ("SoundCloud:\n" + "\n".join(dict.fromkeys(entries))
-                           if entries else "SoundCloud: трек не подтверждён")
+        soundcloud = next((url for url in links if url), None)
+        if soundcloud is None:
+            soundcloud = await find_soundcloud(query)
+    soundcloud_link = (f'<a href="{html.escape(soundcloud, quote=True)}">SoundCloud</a>'
+                       if soundcloud else "SoundCloud: трек не подтверждён")
     return (
-        f'<a href="https://www.youtube.com/results?search_query={encoded}">Поиск YouTube</a>'
-        f' | <a href="https://open.spotify.com/search/{encoded}">Spotify</a>\n{soundcloud_link}'
+        f'<a href="https://www.youtube.com/results?search_query={encoded}">YouTube</a>'
+        f' | <a href="https://open.spotify.com/search/{encoded}">Spotify</a>'
+        f' | {soundcloud_link}'
     )
 
 
